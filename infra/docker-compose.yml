@@ -1,0 +1,278 @@
+# Creator Brahma — Production Docker Compose (Right-sized for Hostinger KVM 2: 2 vCPU / 8 GB RAM)
+# Base images are pinned to verified SHA-256 digests.
+# Total container memory ceilings: ~5.25 GB (leaving ~2.5 GB for Ubuntu OS + page cache + 4 GB swap).
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-creator_brahma}
+      POSTGRES_USER: ${POSTGRES_MIGRATION_USER:-brahma_migrator}
+      POSTGRES_PASSWORD: ${POSTGRES_MIGRATION_PASSWORD}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER:-brahma_app}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD}
+      POSTGRES_DISPATCHER_USER: ${POSTGRES_DISPATCHER_USER:-brahma_dispatcher}
+      POSTGRES_DISPATCHER_PASSWORD: ${POSTGRES_DISPATCHER_PASSWORD}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - max_connections=40
+      - -c
+      - work_mem=8MB
+      - -c
+      - effective_cache_size=1536MB
+      - -c
+      - log_min_duration_statement=500
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./init-db.sh:/docker-entrypoint-initdb.d/01-init-roles.sh:ro
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_MIGRATION_USER:-brahma_migrator} -d ${POSTGRES_DB:-creator_brahma}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+          cpus: "0.75"
+
+  redis:
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    restart: unless-stopped
+    command: >
+      redis-server
+      --appendonly yes
+      --appendfsync everysec
+      --maxmemory 256mb
+      --maxmemory-policy noeviction
+      --requirepass ${REDIS_PASSWORD}
+    volumes:
+      - redis_data:/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+          cpus: "0.15"
+
+  api:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_APP_USER:-brahma_app}:${POSTGRES_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-creator_brahma}
+      MIGRATION_DATABASE_URL: postgresql+psycopg://${POSTGRES_MIGRATION_USER:-brahma_migrator}:${POSTGRES_MIGRATION_PASSWORD}@postgres:5432/${POSTGRES_DB:-creator_brahma}
+      DISPATCHER_DATABASE_URL: postgresql+psycopg://${POSTGRES_DISPATCHER_USER:-brahma_dispatcher}:${POSTGRES_DISPATCHER_PASSWORD}@postgres:5432/${POSTGRES_DB:-creator_brahma}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      LOCAL_STORAGE_DIR: /app/storage
+    volumes:
+      - app_storage:/app/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/live', timeout=3)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+          cpus: "0.60"
+
+  worker-ingestion:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_APP_USER:-brahma_app}:${POSTGRES_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-creator_brahma}
+      DISPATCHER_DATABASE_URL: postgresql+psycopg://${POSTGRES_DISPATCHER_USER:-brahma_dispatcher}:${POSTGRES_DISPATCHER_PASSWORD}@postgres:5432/${POSTGRES_DB:-creator_brahma}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      LOCAL_STORAGE_DIR: /app/storage
+    command: celery -A app.jobs.celery_app worker -Q ingestion,maintenance --concurrency=2 --prefetch-multiplier=1 --loglevel=info
+    volumes:
+      - app_storage:/app/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - internal
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+          cpus: "0.50"
+
+  worker-intelligence:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_APP_USER:-brahma_app}:${POSTGRES_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-creator_brahma}
+      DISPATCHER_DATABASE_URL: postgresql+psycopg://${POSTGRES_DISPATCHER_USER:-brahma_dispatcher}:${POSTGRES_DISPATCHER_PASSWORD}@postgres:5432/${POSTGRES_DB:-creator_brahma}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      LOCAL_STORAGE_DIR: /app/storage
+    command: celery -A app.jobs.celery_app worker -Q intelligence --concurrency=2 --prefetch-multiplier=1 --loglevel=info
+    volumes:
+      - app_storage:/app/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - internal
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
+          cpus: "0.60"
+
+  worker-notifications:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_APP_USER:-brahma_app}:${POSTGRES_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-creator_brahma}
+      DISPATCHER_DATABASE_URL: postgresql+psycopg://${POSTGRES_DISPATCHER_USER:-brahma_dispatcher}:${POSTGRES_DISPATCHER_PASSWORD}@postgres:5432/${POSTGRES_DB:-creator_brahma}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      LOCAL_STORAGE_DIR: /app/storage
+    command: celery -A app.jobs.celery_app worker -Q notifications,reports --concurrency=1 --prefetch-multiplier=1 --loglevel=info
+    volumes:
+      - app_storage:/app/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - internal
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+          cpus: "0.25"
+
+  beat:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_APP_USER:-brahma_app}:${POSTGRES_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-creator_brahma}
+      DISPATCHER_DATABASE_URL: postgresql+psycopg://${POSTGRES_DISPATCHER_USER:-brahma_dispatcher}:${POSTGRES_DISPATCHER_PASSWORD}@postgres:5432/${POSTGRES_DB:-creator_brahma}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+    command: celery -A app.jobs.celery_app beat --loglevel=info
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - internal
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.10"
+
+  caddy:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.web
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - internal
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+          cpus: "0.15"
+
+  laya:
+    build:
+      context: /opt/laya
+      dockerfile: Dockerfile
+      args:
+        TORCH_INDEX: cpu
+    restart: unless-stopped
+    command: ["laya-serve"]
+    environment:
+      LAYA_HOST: "0.0.0.0"
+      LAYA_PORT: "8000"
+      LAYA_DEVICE: "cpu"
+      LAYA_THREADS: "2"
+      LAYA_PRELOAD: "0"
+      LAYA_DEFAULT_MODEL: "multilingual"
+      HF_HOME: "/home/laya/.cache/huggingface"
+    volumes:
+      - laya_weights:/home/laya/.cache/huggingface
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)\""]
+      interval: 20s
+      timeout: 8s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 2560M
+          cpus: "1.25"
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  pg_data:
+  redis_data:
+  app_storage:
+  caddy_data:
+  caddy_config:
+  laya_weights:
